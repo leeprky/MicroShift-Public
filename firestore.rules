@@ -1,0 +1,94 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: users/{userId}/backup
+// Document ID: state (single-user backup document; all other doc IDs denied)
+// Access: Authenticated owner only (request.auth.uid == userId)
+// Fields:
+//   - payloadJson: string (required, max 900000 chars) - serialized CloudBackupPayload JSON
+//   - updatedAtEpochMs: int (required) - client-side Unix epoch timestamp in milliseconds
+//   - appVersion: string (required, max 32 chars) - Android/client BuildConfig.VERSION_NAME
+//   - schemaVersion: int (required, >= 1) - backup payload schema version
+//
+// Notes:
+//   - The parent users/{userId} document is intentionally not used by the app
+//     and remains denied by the default-deny rule.
+//   - All writes overwrite the single 'state' document via set(); there are no
+//     immutable fields inside the payload document itself.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is from an authenticated user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the target user path
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that all required fields are present
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate a string field does not exceed the given character limit
+    function isStringWithMaxLength(value, maxLen) {
+      return value is string && value.size() <= maxLen;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    // Strict schema and size validator for users/{userId}/backup/state
+    // Called on BOTH create and update to prevent update bypasses.
+    function isValidBackupState(data) {
+      let allowedFields = ['payloadJson', 'updatedAtEpochMs', 'appVersion', 'schemaVersion'];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             isStringWithMaxLength(data.payloadJson, 900000) &&
+             data.updatedAtEpochMs is int &&
+             isStringWithMaxLength(data.appVersion, 32) &&
+             data.schemaVersion is int &&
+             data.schemaVersion >= 1;
+    }
+
+    // ===============================================================
+    // Default Deny
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // User Cloud Backup
+    // ===============================================================
+
+    match /users/{userId}/backup/{docId} {
+      allow read, delete: if isOwner(userId) && docId == 'state';
+      allow create, update: if isOwner(userId) &&
+                               docId == 'state' &&
+                               isValidBackupState(request.resource.data);
+    }
+  }
+}
